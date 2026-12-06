@@ -21,7 +21,8 @@ class JosrachatClaude
     public static function defaultModels()
     {
         return array(
-            'claude-haiku-5-5' => array('label' => 'Claude Haiku 5.5 (el más barato, recomendado)', 'in' => 0.10, 'cw' => 0.125, 'cr' => 0.01, 'out' => 0.50),
+            // Haiku 5.5 cobra 5 veces más cuando la entrada pasa de 100.000 tokens.
+            'claude-haiku-5-5' => array('label' => 'Claude Haiku 5.5 (el más barato, recomendado)', 'in' => 0.10, 'cw' => 0.125, 'cr' => 0.01, 'out' => 0.50, 'long_from' => 100000, 'long_mult' => 5),
             'claude-sonnet-5-5' => array('label' => 'Claude Sonnet 5.5 (más listo, unas 20 veces más caro)', 'in' => 2.00, 'cw' => 2.50, 'cr' => 0.10, 'out' => 10.00),
             'claude-haiku-4-5' => array('label' => 'Claude Haiku 4.5 (generación anterior)', 'in' => 1.00, 'cw' => 1.25, 'cr' => 0.10, 'out' => 5.00),
         );
@@ -69,8 +70,15 @@ class JosrachatClaude
     public static function cost($model, array $usage)
     {
         $p = self::prices($model);
+        $mult = 1;
+        if (!empty($p['long_from'])) {
+            $in = self::u($usage, 'input_tokens') + self::u($usage, 'cache_creation_input_tokens') + self::u($usage, 'cache_read_input_tokens');
+            if ($in > (int) $p['long_from']) {
+                $mult = (float) $p['long_mult'];
+            }
+        }
 
-        return (self::u($usage, 'input_tokens') * $p['in']
+        return $mult * (self::u($usage, 'input_tokens') * $p['in']
             + self::u($usage, 'cache_creation_input_tokens') * $p['cw']
             + self::u($usage, 'cache_read_input_tokens') * $p['cr']
             + self::u($usage, 'output_tokens') * $p['out']) / 1000000;
@@ -94,7 +102,8 @@ class JosrachatClaude
 
     /**
      * Llama a la API. Devuelve array('ok' => bool, 'data' => respuesta, 'error' => motivo legible, 'usage' => ...).
-     * Reintenta una vez si Anthropic está saturado o hay un corte de red.
+     * Reintenta una vez si Anthropic está saturado o no se pudo conectar. Si la llamada se corta por
+     * tiempo NO se reintenta: Anthropic puede haberla procesado y cobrado igual.
      */
     public static function call(array $payload, $timeout = 45)
     {
@@ -131,14 +140,19 @@ class JosrachatClaude
             $raw = curl_exec($ch);
             $http = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
             $curlError = curl_error($ch);
+            $curlErrno = curl_errno($ch);
             curl_close($ch);
 
-            $retry = ($raw === false || in_array($http, array(500, 502, 503, 529), true)) && $attempt < 2;
+            $timedOut = $raw === false && $curlErrno === 28;
+            $retry = (($raw === false && !$timedOut) || in_array($http, array(500, 502, 503, 529), true)) && $attempt < 2;
             if ($retry) {
                 sleep(2);
             }
         } while ($retry);
 
+        if ($timedOut) {
+            return array('ok' => false, 'timeout' => true, 'error' => 'Anthropic no respondió en ' . (int) $timeout . ' s y se cortó la llamada (puede haberse cobrado igual): ' . $curlError);
+        }
         if ($raw === false) {
             return array('ok' => false, 'error' => 'No se pudo conectar con Anthropic: ' . $curlError);
         }

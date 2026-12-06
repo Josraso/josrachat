@@ -87,6 +87,7 @@ class JosrachatBot
         if ((int) $conv['blocked']) {
             return 'blocked';
         }
+        $perShop = (int) Configuration::get('JOSRACHAT_LIMIT_SHOP_HOUR');
         $perHour = (int) Configuration::get('JOSRACHAT_LIMIT_CONV_HOUR');
         $perDay = (int) Configuration::get('JOSRACHAT_LIMIT_IP_DAY');
         $db = Db::getInstance();
@@ -108,6 +109,23 @@ class JosrachatBot
             );
             if ($n >= $perDay) {
                 return 'day';
+            }
+        }
+        // Toda la tienda: los robots cambian de IP y abren una conversación nueva en cada mensaje.
+        if ($perShop > 0) {
+            $n = (int) $db->getValue(
+                'SELECT COUNT(*) FROM `' . _DB_PREFIX_ . 'josrachat_message` m
+                 INNER JOIN `' . _DB_PREFIX_ . 'josrachat_conversation` c ON c.`id_conversation` = m.`id_conversation`
+                 WHERE c.`id_shop` = ' . (int) $this->idShop . ' AND m.`role` = "user"
+                   AND m.`date_add` >= "' . pSQL(date('Y-m-d H:i:s', time() - 3600)) . '"'
+            );
+            if ($n >= $perShop) {
+                JosrachatClaude::sendAlert($this->module, sprintf(
+                    'El asistente ha recibido %d mensajes en la última hora, el límite de toda la tienda. Mientras siga así, muestra las opciones de contacto en vez de llamar a la IA. Si no es normal, mira en Conversaciones de dónde vienen.',
+                    $n
+                ), 'limite-tienda');
+
+                return 'shop';
             }
         }
 
@@ -255,6 +273,25 @@ class JosrachatBot
      */
     public function reply(array $conv, $text, $idProductViewing = 0)
     {
+        // Una sola respuesta a la vez por conversación: si llegan mensajes en paralelo, no se
+        // lanzan varias llamadas a la IA a la vez (y el tope de gasto no se puede saltar así).
+        $lock = 'josrachat_' . Tools::substr(md5(_DB_NAME_ . _DB_PREFIX_), 0, 8) . '_' . (int) $conv['id_conversation'];
+        if (!(int) Db::getInstance()->getValue('SELECT GET_LOCK("' . pSQL($lock) . '", 0)')) {
+            return array('reply' => $this->t('busy'), 'contact' => false);
+        }
+        try {
+            $result = $this->doReply($conv, $text, $idProductViewing);
+        } catch (Exception $e) {
+            Db::getInstance()->getValue('SELECT RELEASE_LOCK("' . pSQL($lock) . '")');
+            throw $e;
+        }
+        Db::getInstance()->getValue('SELECT RELEASE_LOCK("' . pSQL($lock) . '")');
+
+        return $result;
+    }
+
+    protected function doReply(array $conv, $text, $idProductViewing)
+    {
         $idConv = (int) $conv['id_conversation'];
         $db = Db::getInstance();
 
@@ -307,12 +344,23 @@ class JosrachatBot
                 'tools' => JosrachatTools::definitions(),
                 'messages' => $messages,
             );
+            // el tope se vuelve a mirar en cada vuelta, no solo al empezar
+            if ($round > 0) {
+                $budget = JosrachatClaude::budgetBlock($this->idShop, $this->module);
+                if ($budget !== '') {
+                    return $this->fallback($idConv, 'budget', $budget, $cost, $usedTools, $tokensIn, $tokensOut);
+                }
+            }
             if ($round === self::MAX_TOOL_ROUNDS) {
                 // Última vuelta: obligar a contestar con lo que ya tiene.
                 $payload['tool_choice'] = array('type' => 'none');
             }
             $res = JosrachatClaude::call($payload);
             if (!$res['ok']) {
+                if (!empty($res['timeout'])) {
+                    // queda a la vista en Consumo aunque no se sepa lo que costó
+                    JosrachatClaude::logUsage($this->idShop, $idConv, 'cortada', $model, array());
+                }
                 $this->logError($idConv, $res);
 
                 return $this->fallback($idConv, 'error', $res['error'], $cost, $usedTools, $tokensIn, $tokensOut);
@@ -410,6 +458,7 @@ class JosrachatBot
             'noanswer' => $es ? 'Perdona, no he podido encontrar una respuesta. ¿Quieres hablar con una persona de la tienda?' : 'Sorry, I could not find an answer. Would you like to talk to someone from the shop?',
             'error' => $es ? 'Ahora mismo no puedo responder. Puedes contactar con nosotros por aquí:' : 'I cannot answer right now. You can contact us here:',
             'budget' => $es ? 'Ahora mismo el asistente no está disponible. Puedes contactar con nosotros por aquí:' : 'The assistant is not available right now. You can contact us here:',
+            'busy' => $es ? 'Un momento, todavía estoy respondiendo a tu mensaje anterior.' : 'One moment, I am still answering your previous message.',
         );
 
         return $texts[$key];

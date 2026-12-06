@@ -31,7 +31,7 @@ class Josrachat extends Module
     {
         $this->name = 'josrachat';
         $this->tab = 'front_office_features';
-        $this->version = '2.0.11';
+        $this->version = '2.0.12';
         $this->author = 'josra';
         $this->need_instance = 0;
         $this->bootstrap = true;
@@ -96,6 +96,7 @@ class Josrachat extends Module
             'JOSRACHAT_CAP_DAY' => '3',
             'JOSRACHAT_LIMIT_CONV_HOUR' => 20,
             'JOSRACHAT_LIMIT_IP_DAY' => 60,
+            'JOSRACHAT_LIMIT_SHOP_HOUR' => 100,
             'JOSRACHAT_BOT_NAME' => 'Asistente',
             'JOSRACHAT_COLOR' => '#2563eb',
             'JOSRACHAT_POSITION' => 'right',
@@ -609,7 +610,7 @@ class Josrachat extends Module
             'JOSRACHAT_ACTIVE', 'JOSRACHAT_WORKSPACE', 'JOSRACHAT_MODEL', 'JOSRACHAT_BOT_NAME', 'JOSRACHAT_INSTRUCTIONS', 'JOSRACHAT_ORDER_INSTRUCTIONS', 'JOSRACHAT_COLOR',
             'JOSRACHAT_POSITION', 'JOSRACHAT_MOBILE', 'JOSRACHAT_WHATSAPP', 'JOSRACHAT_PHONE', 'JOSRACHAT_CONTACT_EMAIL',
             'JOSRACHAT_USD_EUR', 'JOSRACHAT_CAP_MONTH', 'JOSRACHAT_CAP_DAY', 'JOSRACHAT_ALERT_EMAIL',
-            'JOSRACHAT_LIMIT_CONV_HOUR', 'JOSRACHAT_LIMIT_IP_DAY',
+            'JOSRACHAT_LIMIT_CONV_HOUR', 'JOSRACHAT_LIMIT_IP_DAY', 'JOSRACHAT_LIMIT_SHOP_HOUR',
         );
     }
 
@@ -664,7 +665,7 @@ class Josrachat extends Module
             $v = Tools::getValue($k);
             if (in_array($k, array('JOSRACHAT_USD_EUR', 'JOSRACHAT_CAP_MONTH', 'JOSRACHAT_CAP_DAY'), true)) {
                 $v = (string) max(0, $num($v));
-            } elseif (in_array($k, array('JOSRACHAT_LIMIT_CONV_HOUR', 'JOSRACHAT_LIMIT_IP_DAY', 'JOSRACHAT_ACTIVE', 'JOSRACHAT_MOBILE'), true)) {
+            } elseif (in_array($k, array('JOSRACHAT_LIMIT_CONV_HOUR', 'JOSRACHAT_LIMIT_IP_DAY', 'JOSRACHAT_LIMIT_SHOP_HOUR', 'JOSRACHAT_ACTIVE', 'JOSRACHAT_MOBILE'), true)) {
                 $v = max(0, (int) $v);
             } elseif ($k === 'JOSRACHAT_MODEL' && !isset($models[$v])) {
                 $v = 'claude-haiku-5-5';
@@ -776,6 +777,7 @@ class Josrachat extends Module
                 array('type' => 'text', 'label' => $this->l('Email de avisos'), 'name' => 'JOSRACHAT_ALERT_EMAIL', 'col' => 4, 'desc' => $this->l('Recibe el aviso del 80 % y los errores graves (sin saldo, clave no válida). Vacío para usar el de la tienda.')),
                 array('type' => 'text', 'label' => $this->l('Mensajes por conversación y hora'), 'name' => 'JOSRACHAT_LIMIT_CONV_HOUR', 'col' => 2, 'desc' => $this->l('0 = sin límite.')),
                 array('type' => 'text', 'label' => $this->l('Mensajes por IP y día'), 'name' => 'JOSRACHAT_LIMIT_IP_DAY', 'col' => 2, 'desc' => $this->l('Evita que alguien gaste tu saldo a propósito. 0 = sin límite.')),
+                array('type' => 'text', 'label' => $this->l('Mensajes de toda la tienda por hora'), 'name' => 'JOSRACHAT_LIMIT_SHOP_HOUR', 'col' => 2, 'desc' => $this->l('Sumando todos los visitantes. Frena a los robots que cambian de IP y abren una conversación nueva en cada mensaje. Al llegar, el asistente muestra las opciones de contacto y te llega un aviso por email (uno al día). 0 = sin límite.')),
                 array('type' => 'html', 'name' => 'jrc_prices_title', 'html_content' => '<p class="help-block">' . sprintf($this->l('Tarifas de Anthropic para %s en dólares por millón de tokens. Vienen puestas las publicadas; cámbialas solo si Anthropic las cambia (anthropic.com/pricing).'), '<strong>' . Tools::safeOutput($model) . '</strong>') . '</p>'),
                 array('type' => 'text', 'label' => $this->l('Entrada'), 'name' => 'JOSRACHAT_PRICE_IN', 'prefix' => '$', 'col' => 2),
                 array('type' => 'text', 'label' => $this->l('Escritura en caché'), 'name' => 'JOSRACHAT_PRICE_CW', 'prefix' => '$', 'col' => 2),
@@ -1278,7 +1280,8 @@ class Josrachat extends Module
         $filter = Tools::getValue('jrc_filter', 'attention');
         $filters = array(
             'attention' => array('label' => $this->l('Para revisar'), 'where' => '(c.`need_human` = 1 OR c.`no_answer` = 1) AND c.`reviewed` = 0'),
-            'all' => array('label' => $this->l('Todas'), 'where' => 'NOT EXISTS (SELECT 1 FROM `' . _DB_PREFIX_ . 'josrachat_message` sm WHERE sm.`id_conversation` = c.`id_conversation` AND sm.`role` = "spam")'),
+            // solo se ocultan las que no tienen nada más que formularios de spam: si hubo chat, sale
+            'all' => array('label' => $this->l('Todas'), 'where' => 'EXISTS (SELECT 1 FROM `' . _DB_PREFIX_ . 'josrachat_message` am WHERE am.`id_conversation` = c.`id_conversation` AND am.`role` <> "spam")'),
             'no_answer' => array('label' => $this->l('Sin respuesta'), 'where' => 'c.`no_answer` = 1'),
             'human' => array('label' => $this->l('Pidieron persona'), 'where' => 'c.`need_human` = 1'),
             'order' => array('label' => $this->l('Con pedido'), 'where' => 'c.`id_order` > 0'),
@@ -1540,7 +1543,7 @@ class Josrachat extends Module
         unset($m);
 
         $byType = $db->executeS('SELECT `type`, COUNT(*) AS n, SUM(`cost`) AS cost FROM `' . $u . '` WHERE `id_shop` = ' . $idShop . ' AND `date_add` >= "' . pSQL(date('Y-m-01 00:00:00')) . '" GROUP BY `type`');
-        $typeNames = array('chat' => $this->l('Respuestas a clientes'), 'documento' => $this->l('Lectura de PDF'), 'prueba' => $this->l('Pruebas de conexión'));
+        $typeNames = array('chat' => $this->l('Respuestas a clientes'), 'documento' => $this->l('Lectura de PDF'), 'prueba' => $this->l('Pruebas de conexión'), 'cortada' => $this->l('Llamadas cortadas por tiempo (Anthropic puede cobrarlas; coste desconocido)'));
         foreach ($byType as &$t) {
             $t['label'] = isset($typeNames[$t['type']]) ? $typeNames[$t['type']] : $t['type'];
             $t['eur_txt'] = self::eur(JosrachatClaude::toEur((float) $t['cost']));

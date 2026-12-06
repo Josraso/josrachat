@@ -112,7 +112,9 @@ class JosrachatAjaxModuleFrontController extends ModuleFrontController
             $es = in_array($this->context->language->iso_code, array('es', 'gl', 'ca'), true);
             $this->out(array(
                 'ok' => true,
-                'reply' => $es ? 'Has enviado muchos mensajes seguidos. Si lo necesitas, contacta con nosotros por aquí:' : 'You have sent too many messages. If you need help, contact us here:',
+                'reply' => $limit === 'shop'
+                    ? ($es ? 'Ahora mismo el asistente está muy solicitado. Puedes contactar con nosotros por aquí:' : 'The assistant is very busy right now. You can contact us here:')
+                    : ($es ? 'Has enviado muchos mensajes seguidos. Si lo necesitas, contacta con nosotros por aquí:' : 'You have sent too many messages. If you need help, contact us here:'),
                 'contact' => true,
             ));
         }
